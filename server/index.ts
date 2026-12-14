@@ -16,7 +16,7 @@ let submissions: Submissions | undefined;
 let uploads: Uploads | undefined;
 let library: Library | undefined;
 let releaseRuntime: (() => Promise<void>) | undefined;
-let online: Awaited<ReturnType<typeof openOnline>> | undefined;
+let online: ReturnType<typeof openOnline> | undefined;
 
 const stop = async () => {
   if (stopping) {
@@ -40,7 +40,7 @@ try {
   library = new Library(submissions, uploads);
   await library.recover();
   const catalog = new Catalog(submissions, uploads);
-  online = await openOnline(submissions.root);
+  online = openOnline(submissions.root);
   connection = await connectDiscord(config, submissions, library);
   const discord = connection;
 
@@ -55,10 +55,12 @@ try {
       const discordReady = discord.client.isReady();
       const storageReady = submissions!.isReady() && await uploads!.isReady();
       if (new URL(request.url).pathname.startsWith("/api/online")) {
-        if (!storageReady) { return Response.json({ error: "service_unavailable" }, { status: 503 }); }
         const peer = http.requestIP(request)?.address ?? "unknown";
-        const ip = peer === "127.0.0.1" || peer === "::1" ? request.headers.get("X-Real-IP") ?? peer : peer;
-        return online!.online.handle(request, ip);
+        if ((peer !== "127.0.0.1" && peer !== "::1") || request.headers.get("X-Forwarded-Proto") !== "https") {
+          return Response.json({ error: "https_required" }, { status: 403 });
+        }
+        if (!storageReady) { return Response.json({ error: "service_unavailable" }, { status: 503 }); }
+        return online!.online.handle(request, request.headers.get("X-Real-IP") ?? peer);
       }
       return handleRequest(request, discordReady, storageReady, catalog);
     },

@@ -1,6 +1,4 @@
 import { Database } from "bun:sqlite";
-import { createCipheriv, createDecipheriv, createHmac, createPublicKey, generateKeyPairSync, privateDecrypt, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod } from "node:fs/promises";
 import { join } from "node:path";
 import { Accounts, digest, OnlineError } from "./accounts";
 import { Scores } from "./scores";
@@ -8,33 +6,12 @@ import { Ratings } from "./ratings";
 import { Downloads } from "./downloads";
 import { Beatpoints } from "./beatpoints";
 
-type Envelope = { key?: string; iv: string; data: string; mac: string };
-
-export function seal(value: unknown, key: Buffer): Envelope {
-  const iv = randomBytes(16);
-  const cipher = createCipheriv("aes-256-cbc", key.subarray(0, 32), iv);
-  const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
-  const mac = createHmac("sha256", key.subarray(32)).update(iv).update(data).digest("base64");
-  return { iv: iv.toString("base64"), data: data.toString("base64"), mac };
-}
-
-export function unseal(value: Envelope, key: Buffer) {
-  const iv = Buffer.from(value.iv, "base64");
-  const data = Buffer.from(value.data, "base64");
-  const mac = Buffer.from(value.mac, "base64");
-  const expected = createHmac("sha256", key.subarray(32)).update(iv).update(data).digest();
-  if (iv.length !== 16 || mac.length !== expected.length || !timingSafeEqual(mac, expected)) { throw new OnlineError("invalid_envelope"); }
-  const cipher = createDecipheriv("aes-256-cbc", key.subarray(0, 32), iv);
-  return JSON.parse(Buffer.concat([cipher.update(data), cipher.final()]).toString("utf8")) as Record<string, unknown>;
-}
-
 export class Online {
   readonly accounts: Accounts;
   readonly scores: Scores;
   readonly ratings: Ratings;
   readonly downloads: Downloads;
   readonly beatpoints: Beatpoints;
-  readonly publicKey: { modulus: string; exponent: string };
   private readonly limits = new Map<string, { until: number; count: number }>();
   private active = 0;
   private revisionVersion = -1;
@@ -42,7 +19,7 @@ export class Online {
   private readonly watchers = new Set<() => void>();
   private timer: ReturnType<typeof setInterval> | undefined;
 
-  constructor(private readonly db: Database, private readonly privateKey: string) {
+  constructor(private readonly db: Database) {
     this.accounts = new Accounts(db);
     this.scores = new Scores(db);
     this.ratings = new Ratings(db);
@@ -54,8 +31,6 @@ export class Online {
     db.run("CREATE TRIGGER IF NOT EXISTS revisions_added AFTER INSERT ON projects BEGIN UPDATE revision_changes SET version = version + 1 WHERE id = 1; END");
     db.run("CREATE TRIGGER IF NOT EXISTS revisions_updated AFTER UPDATE OF current_revision_id ON projects WHEN OLD.current_revision_id IS NOT NEW.current_revision_id BEGIN UPDATE revision_changes SET version = version + 1 WHERE id = 1; END");
     db.run("CREATE TRIGGER IF NOT EXISTS revisions_removed AFTER DELETE ON projects BEGIN UPDATE revision_changes SET version = version + 1 WHERE id = 1; END");
-    const jwk = createPublicKey(privateKey).export({ format: "jwk" });
-    this.publicKey = { modulus: Buffer.from(jwk.n!, "base64url").toString("base64"), exponent: Buffer.from(jwk.e!, "base64url").toString("base64") };
     this.revisionState = this.readRevisions();
   }
 
@@ -110,9 +85,6 @@ export class Online {
   }
 
   async handle(request: Request, ip: string) {
-    if (new URL(request.url).pathname === "/api/online/key" && request.method === "GET") {
-      return Response.json(this.publicKey, { headers: { "Cache-Control": "no-store" } });
-    }
     if (request.method !== "POST" || new URL(request.url).pathname !== "/api/online") {
       return Response.json({ error: "not_found" }, { status: 404 });
     }
@@ -126,14 +98,15 @@ export class Online {
     this.limits.set(ip, limit);
     if (++limit.count > 120) { return Response.json({ error: "try_again_later" }, { status: 429 }); }
     let counted = false;
-    let key: Buffer | undefined;
+    const headers = { "Cache-Control": "no-store" };
     try {
       const raw = await request.text();
-      if (raw.length > 65536) { throw new OnlineError("request_too_large"); }
-      const envelope = JSON.parse(raw) as Envelope;
-      key = privateDecrypt({ key: this.privateKey, oaepHash: "sha1" }, Buffer.from(envelope.key!, "base64"));
-      if (key.length !== 64) { throw new OnlineError("invalid_envelope"); }
-      const input = unseal(envelope, key);
+      if (raw.length > 65536) { return Response.json({ error: "request_too_large" }, { status: 413, headers }); }
+      const value: unknown = JSON.parse(raw);
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return Response.json({ error: "invalid_request" }, { status: 400, headers });
+      }
+      const input = value as Record<string, unknown>;
       if (typeof input.requestId !== "string" || !/^[0-9a-f]{32}$/.test(input.requestId)
         || typeof input.time !== "number" || Math.abs(now - input.time) > 120000) { throw new OnlineError("expired_request"); }
       this.db.run("DELETE FROM online_requests WHERE created_at < ?", [now - 120000]);
@@ -166,25 +139,18 @@ export class Online {
       else if (input.action === "rate") { result = this.ratings.rate(input, this.accounts.user(input.key)); }
       else if (input.action === "download") { result = this.downloads.track(input, this.accounts.user(input.key)); }
       else { throw new OnlineError("invalid_action"); }
-      return Response.json(seal(result, key), { headers: { "Cache-Control": "no-store" } });
+      return Response.json(result, { headers });
     } catch (error) {
-      const body = { error: error instanceof OnlineError ? error.code : "invalid_request" };
-      return Response.json(key?.length === 64 ? seal(body, key) : body, { status: key?.length === 64 ? 200 : 400, headers: { "Cache-Control": "no-store" } });
+      if (error instanceof OnlineError) { return Response.json({ error: error.code }, { headers }); }
+      return Response.json({ error: "invalid_request" }, { status: 400, headers });
     } finally { if (counted) { this.active--; } }
   }
 }
 
-export async function openOnline(root: string) {
-  const path = join(root, "online.pem");
-  if (!await Bun.file(path).exists()) {
-    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072,
-      publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
-    await Bun.write(path, privateKey);
-    await chmod(path, 0o600);
-  }
+export function openOnline(root: string) {
   const db = new Database(join(root, "beatnet.sqlite"), { create: false, strict: true });
   db.run("PRAGMA foreign_keys = ON");
   db.run("PRAGMA busy_timeout = 5000");
-  const online = new Online(db, await Bun.file(path).text());
+  const online = new Online(db);
   return { online, close: () => { online.stop(); db.close(); } };
 }
